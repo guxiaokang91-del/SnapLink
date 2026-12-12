@@ -1,0 +1,6 @@
+bin/
+obj/
+dist/
+.task-temp/
+IconForge/
+*.user
