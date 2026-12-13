@@ -12,7 +12,12 @@ internal sealed partial class MainWindow
     {
         Interval = (int)TimeSpan.FromHours(4).TotalMilliseconds
     };
+    private readonly System.Windows.Forms.Timer telemetryTimer = new()
+    {
+        Interval = (int)TimeSpan.FromHours(12).TotalMilliseconds
+    };
     private CancellationTokenSource? updateOperation;
+    private CancellationTokenSource? telemetryOperation;
 
     private enum UpdateChannelOutcome { Applied, UpToDate, Unavailable }
 
@@ -26,6 +31,20 @@ internal sealed partial class MainWindow
         updateTimer.Tick += (_, _) => _ = CheckForUpdatesAsync(manual: false);
         updateTimer.Start();
         _ = CheckForUpdatesAsync(manual: false);
+        telemetryTimer.Tick += (_, _) => _ = ReportTelemetryAsync();
+        telemetryTimer.Start();
+        _ = ReportTelemetryAsync();
+    }
+
+    private async Task ReportTelemetryAsync()
+    {
+        if (IsDisposed || Disposing) return;
+        telemetryOperation?.Cancel();
+        telemetryOperation?.Dispose();
+        var cts = new CancellationTokenSource();
+        telemetryOperation = cts;
+        try { await UsageTelemetry.ReportAsync(cts.Token); }
+        catch { }
     }
 
     private bool CanApplyUpdate => Enabled && !capturing && !exiting && uploading is null && sharingImage is null &&
@@ -285,5 +304,9 @@ internal sealed partial class MainWindow
         updateTimer.Dispose();
         updateOperation?.Cancel();
         updateOperation = null;
+        telemetryTimer.Dispose();
+        telemetryOperation?.Cancel();
+        telemetryOperation?.Dispose();
+        telemetryOperation = null;
     }
 }
