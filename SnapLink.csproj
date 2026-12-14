@@ -7,7 +7,7 @@
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <AssemblyName>SnapLink</AssemblyName>
     <AssemblyTitle>截图与外链</AssemblyTitle>
-    <Version>1.1.19</Version>
+    <Version>1.1.20</Version>
     <Copyright></Copyright>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
@@ -28,7 +28,7 @@
   </Target>
   <Target Name="RemoveUnusedOcrV5Models" AfterTargets="ComputeFilesToPublish">
     <ItemGroup>
-      <ResolvedFileToPublish Remove="@(ResolvedFileToPublish)" Condition="$([System.String]::Copy('%(ResolvedFileToPublish.RelativePath)').Replace('\', '/').StartsWith('models/v5/'))" />
+      <ResolvedFileToPublish Remove="@(ResolvedFileToPublish)" Condition="$([System.String]::Copy('%(ResolvedFileToPublish.RelativePath)').Replace('\', '/').StartsWith('models/v5/')) And '%(Filename)%(Extension)' != 'ch_PP-LCNet_x0_25_textline_ori_cls_mobile.onnx'" />
     </ItemGroup>
   </Target>
 </Project>
