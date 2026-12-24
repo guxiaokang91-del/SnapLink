@@ -52,7 +52,7 @@ dotnet publish -c Release -r win-x64 --self-contained true -p:PublishSingleFile=
 使用与项目所引用 Velopack 相同版本的 `vpk` 工具打包便携版。后续发布时同步调整项目版本号和 `--packVersion`。
 
 ```powershell
-vpk pack --packId SnapLink.Desktop --packVersion 1.1.20 --packDir dist/Windows-x64 --mainExe SnapLink.exe --runtime win-x64 --channel win --noInst
+vpk pack --packId SnapLink.Desktop --packVersion 1.1.21 --packDir dist/Windows-x64 --mainExe SnapLink.exe --runtime win-x64 --channel win --noInst
 ```
 
 将生成的 `.nupkg` 更新包和 `releases.win.json` 上传到同一个 HTTPS 目录。打包前可在项目的 `UpdateFeed.txt` 填写该目录地址，作为新用户的默认更新地址。软件版权署名可在项目的 `Copyright` 属性中填写。

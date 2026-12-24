@@ -193,7 +193,7 @@ internal sealed class BaijiahaoCookieDialog : Form
 {
     private readonly TextBox input = new()
     {
-        Dock = DockStyle.Top, UseSystemPasswordChar = true, MaxLength = 32768,
+        Dock = DockStyle.Fill, Multiline = true, ScrollBars = ScrollBars.Vertical, MaxLength = 32768,
         AccessibleName = "百家号 Cookie"
     };
     private readonly Label stateLabel;
@@ -206,7 +206,8 @@ internal sealed class BaijiahaoCookieDialog : Form
     public BaijiahaoCookieDialog(Action<bool> loginChanged)
     {
         this.loginChanged = loginChanged;
-        bool hasSaved = BaijiahaoSession.Load() is not null;
+        string? savedCookie = BaijiahaoSession.Load();
+        bool hasSaved = !string.IsNullOrWhiteSpace(savedCookie);
 
         Text = "设置百家号登录 Cookie";
         Font = Theme.Body;
@@ -216,17 +217,18 @@ internal sealed class BaijiahaoCookieDialog : Form
         MaximizeBox = MinimizeBox = false;
         ShowInTaskbar = false;
         BackColor = Theme.Background;
-        ClientSize = new Size(590, 248);
+        ClientSize = new Size(600, 310);
 
         var layout = Theme.Grid();
         layout.Padding = new Padding(22);
-        foreach (int height in new[] { 30, 34, 34, 32, 32, 42 })
+        foreach (int height in new[] { 30, 86, 32, 30, 32, 42 })
             layout.RowStyles.Add(new RowStyle(SizeType.Absolute, height));
 
-        layout.Controls.Add(Theme.Label("直接粘贴已登录 baijiahao.baidu.com 的整条 Cookie 请求标头（无需网页登录）。"), 0, 0);
+        layout.Controls.Add(Theme.Label("粘贴百度/百家号 Cookie，程序会自动只提取 BDUSS 和 BAIDUID_BFESS 保存。"), 0, 0);
+        if (hasSaved) input.Text = savedCookie;
         layout.Controls.Add(input, 0, 1);
         stateLabel = Theme.Label(hasSaved
-            ? "当前状态：本机已加密保存百家号 Cookie（粘贴新值可更新覆盖）。"
+            ? "当前状态：本机已加密保存百家号 Cookie（上方显示当前已保存值，可直接修改覆盖）。"
             : "当前状态：未保存百家号 Cookie。可在浏览器 F12 → Network 中复制 Cookie。", Theme.Muted);
         layout.Controls.Add(stateLabel, 0, 2);
         layout.Controls.Add(Theme.Label("保存前会自动校验账号有效性，仅加密保存在当前 Windows 用户目录。", Theme.Muted), 0, 3);
@@ -251,10 +253,11 @@ internal sealed class BaijiahaoCookieDialog : Form
         if (!TryNormalizeCookie(input.Text, out string cookie))
         {
             statusLabel.ForeColor = Theme.Error;
-            statusLabel.Text = "Cookie 格式无效。请粘贴形如 BDUSS=...; bjhStoken=... 的整行内容。";
+            statusLabel.Text = "未提取到有效的 BDUSS。请粘贴包含 BDUSS=...（及 BAIDUID_BFESS=...）的百度 Cookie。";
             return;
         }
 
+        input.Text = cookie;
         busy = true;
         saveButton.Enabled = false;
         clearButton.Enabled = false;
@@ -265,7 +268,6 @@ internal sealed class BaijiahaoCookieDialog : Form
             await BaijiahaoApi.GetAuthAsync(cookie);
             if (IsDisposed) return;
             if (cookie != BaijiahaoSession.Load()) BaijiahaoSession.Save(cookie);
-            input.Clear();
             loginChanged(true);
             DialogResult = DialogResult.OK;
         }
@@ -305,6 +307,7 @@ internal sealed class BaijiahaoCookieDialog : Form
         try
         {
             BaijiahaoSession.Clear();
+            input.Clear();
             loginChanged(false);
             clearButton.Enabled = false;
             stateLabel.Text = "当前状态：未保存百家号 Cookie。";
@@ -322,35 +325,35 @@ internal sealed class BaijiahaoCookieDialog : Form
     {
         normalized = "";
         if (string.IsNullOrWhiteSpace(rawInput)) return false;
-        rawInput = rawInput.Trim();
-        if (rawInput.Any(c => c is '\r' or '\n')) return false;
-        if (rawInput.StartsWith("Cookie:", StringComparison.OrdinalIgnoreCase))
-            rawInput = rawInput[7..].Trim();
 
-        var orderedNames = new List<string>();
-        var values = new Dictionary<string, string>(StringComparer.Ordinal);
-        foreach (string fragment in rawInput.Split(';', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries))
+        string? bduss = null;
+        string? baiduidBfess = null;
+
+        foreach (string line in rawInput.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
         {
-            int split = fragment.IndexOf('=');
-            if (split <= 0)
-            {
-                // Browser document.cookie strings occasionally include bare "undefined" entries; skip them safely.
-                if (string.Equals(fragment, "undefined", StringComparison.OrdinalIgnoreCase)) continue;
-                return false;
-            }
-            string name = fragment[..split].Trim();
-            string value = fragment[(split + 1)..].Trim();
-            if (name.Length == 0 ||
-                !name.All(c => char.IsAsciiLetterOrDigit(c) || "!#$%&'*+-.^`_|~".Contains(c)) ||
-                value.Any(c => c < 32 || c >= 127))
-                return false;
+            string cleaned = line.StartsWith("Cookie:", StringComparison.OrdinalIgnoreCase)
+                ? line[7..].Trim()
+                : line;
 
-            if (!values.ContainsKey(name)) orderedNames.Add(name);
-            values[name] = value;
+            foreach (string fragment in cleaned.Split(';', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries))
+            {
+                int split = fragment.IndexOf('=');
+                if (split <= 0) continue;
+                string name = fragment[..split].Trim();
+                string value = fragment[(split + 1)..].Trim();
+                if (value.Length == 0 || value.Any(c => c < 32 || c >= 127)) continue;
+
+                if (string.Equals(name, "BDUSS", StringComparison.Ordinal))
+                    bduss = value;
+                else if (string.Equals(name, "BAIDUID_BFESS", StringComparison.Ordinal))
+                    baiduidBfess = value;
+            }
         }
 
-        if (orderedNames.Count == 0) return false;
-        normalized = string.Join("; ", orderedNames.Select(name => $"{name}={values[name]}"));
+        if (string.IsNullOrEmpty(bduss)) return false;
+        normalized = string.IsNullOrEmpty(baiduidBfess)
+            ? $"BDUSS={bduss}"
+            : $"BDUSS={bduss}; BAIDUID_BFESS={baiduidBfess}";
         return true;
     }
 }
