@@ -140,7 +140,7 @@ internal static class LanzouUploadApi
         using var doc = JsonDocument.Parse(raw);
         var root = doc.RootElement;
         int zt = ReadInt(root, "zt");
-        if (zt != 1)
+        if (zt != 1 && zt != 2)
         {
             string info = ReadString(root, "info");
             throw new LanzouUploadException(string.IsNullOrWhiteSpace(info)
@@ -183,7 +183,8 @@ internal static class LanzouUploadApi
             string raw = await res.Content.ReadAsStringAsync(token);
             using var doc = ParseJsonResponse(raw);
             var root = doc.RootElement;
-            if (ReadInt(root, "zt") != 1)
+            int folderZt = ReadInt(root, "zt");
+            if (folderZt != 1 && folderZt != 2)
                 throw new LanzouUploadException("蓝奏云登录已失效或无法读取目录列表。", expired: true);
 
             if (root.TryGetProperty("text", out var list) && list.ValueKind == JsonValueKind.Array)
