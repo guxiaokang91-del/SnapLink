@@ -46,6 +46,7 @@ internal sealed partial class MainWindow : Form
     private SettingsDialog? settingsDialog;
     private KeySettings keys = KeySettings.Load();
     private ToutiaoWindow? toutiao;
+    private LanzouUploadDialog? lanzouUploadDialog;
     private CancellationTokenSource? uploading;
     private CancellationTokenSource? sharingImage;
     private CancellationTokenSource? adLoading;
@@ -115,8 +116,8 @@ internal sealed partial class MainWindow : Form
         BackColor = Theme.Background;
         AutoScaleMode = AutoScaleMode.Dpi;
         StartPosition = FormStartPosition.CenterScreen;
-        ClientSize = new Size(1180, 650);
-        MinimumSize = new Size(1020, 460);
+        ClientSize = new Size(1260, 650);
+        MinimumSize = new Size(1100, 460);
 
         var layout = Theme.Grid();
         layout.Padding = new Padding(16, 12, 16, 14);
@@ -147,6 +148,7 @@ internal sealed partial class MainWindow : Form
         longButton = MainToolbarButton("长截图", EditorIcon.Scroll, () => _ = CaptureLongAsync(), primary: true);
         webButton = MainToolbarButton("网页长图", EditorIcon.Globe, CaptureWebPage, primary: true);
         batchButton = MainToolbarButton("批量上传", EditorIcon.Upload, HandleBatchToolbarClick);
+        var lanzouButton = MainToolbarButton("蓝奏传文件", EditorIcon.Upload, () => OpenLanzouUpload());
         var qrButton = MainToolbarButton("生成二维码", EditorIcon.QrCode, GenerateQrCode);
         var settingsButton = MainToolbarButton("设置", EditorIcon.Settings, OpenSettings);
         var helpButton = MainToolbarButton("帮助", EditorIcon.Help, OpenHelp);
@@ -158,7 +160,7 @@ internal sealed partial class MainWindow : Form
         actions.Controls.AddRange([
             fullButton, regionButton, longButton, webButton,
             CreateToolbarDivider(),
-            batchButton, qrButton, settingsButton, helpButton,
+            batchButton, lanzouButton, qrButton, settingsButton, helpButton,
             CreateToolbarDivider(),
             loginButton, baijiahaoLoginButton
         ]);
@@ -792,6 +794,7 @@ internal sealed partial class MainWindow : Form
     private async Task ImportFilesAsync(string[] paths)
     {
         var added = new List<CaptureEntry>();
+        var nonImages = new List<string>();
         int skipped = 0;
         foreach (string source in paths.Distinct(StringComparer.OrdinalIgnoreCase))
         {
@@ -799,6 +802,13 @@ internal sealed partial class MainWindow : Form
             try
             {
                 if (!File.Exists(source)) { skipped++; continue; }
+                string ext = Path.GetExtension(source).ToLowerInvariant();
+                if (ext is ".zip" or ".rar" or ".7z" or ".tar" or ".gz" or ".exe" or ".apk" or ".pdf"
+                    or ".doc" or ".docx" or ".xls" or ".xlsx" or ".ppt" or ".pptx" or ".txt" or ".mp4" or ".mp3")
+                {
+                    nonImages.Add(source);
+                    continue;
+                }
                 byte[] bytes = await File.ReadAllBytesAsync(source);
                 if (IsDisposed) return;
                 if (WebImageDrop.IsGifBytes(bytes))
@@ -821,13 +831,35 @@ internal sealed partial class MainWindow : Form
             await Task.Yield();
         }
         if (IsDisposed) return;
+        if (nonImages.Count > 0)
+            OpenLanzouUpload(nonImages);
         added.RemoveAll(entry => !captures.Contains(entry));
         if (added.Count == 0)
         {
-            SetStatus("没有可添加的图片。支持 PNG、JPEG、GIF、BMP、TIFF、WebP 和 AVIF。", true);
+            if (nonImages.Count == 0)
+                SetStatus("没有可添加的图片。支持 PNG、JPEG、GIF、BMP、TIFF、WebP 和 AVIF；压缩包可直接拖入走蓝奏云上传。", true);
             return;
         }
         FinishImportedEntries(added, $"已添加 {added.Count} 张图片" + (skipped == 0 ? "" : $"，跳过 {skipped} 个文件"));
+    }
+
+    private void OpenLanzouUpload(IEnumerable<string>? filesToUpload = null)
+    {
+        if (lanzouUploadDialog is null || lanzouUploadDialog.IsDisposed)
+        {
+            lanzouUploadDialog = new LanzouUploadDialog();
+            lanzouUploadDialog.FormClosed += (_, _) => lanzouUploadDialog = null;
+            lanzouUploadDialog.Show();
+        }
+        else
+        {
+            if (lanzouUploadDialog.WindowState == FormWindowState.Minimized)
+                lanzouUploadDialog.WindowState = FormWindowState.Normal;
+            if (!lanzouUploadDialog.Visible) lanzouUploadDialog.Show();
+            lanzouUploadDialog.Activate();
+        }
+        if (filesToUpload is not null)
+            lanzouUploadDialog.EnqueueFiles(filesToUpload);
     }
 
     private async Task ImportWebImageAsync(DroppedWebImage dropped)
@@ -1997,6 +2029,7 @@ internal sealed partial class MainWindow : Form
             foreach (var editor in openEditors.Values.ToArray())
                 if (!editor.IsDisposed) editor.Dispose();
             openEditors.Clear();
+            lanzouUploadDialog?.Dispose();
             WebViewImageDecoder.Shutdown();
             toutiao?.Dispose();
             toast.Dispose();
