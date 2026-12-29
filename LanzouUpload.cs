@@ -89,6 +89,16 @@ internal sealed record LanzouFolder(string Id, string Name)
     public override string ToString() => Name;
 }
 
+internal sealed record LanzouCloudItem(
+    string Id,
+    string Name,
+    bool IsFolder,
+    string Size,
+    string Time,
+    string Downloads,
+    Uri? ShareUrl = null,
+    string? Password = null);
+
 internal sealed record LanzouUploadResult(string FileId, string FileName, Uri ShareUrl, string? Password);
 
 internal static class LanzouUploadApi
@@ -151,6 +161,151 @@ internal static class LanzouUploadApi
             }
         }
         return folders;
+    }
+
+    internal static async Task<(List<LanzouCloudItem> Folders, List<LanzouCloudItem> Files)> ListDirectoryAsync(
+        string cookie, string folderId, CancellationToken token = default)
+    {
+        string targetId = string.IsNullOrWhiteSpace(folderId) ? "-1" : folderId;
+        var folders = new List<LanzouCloudItem>();
+        var files = new List<LanzouCloudItem>();
+
+        // 1. 获取子目录列表 (task=47)
+        using (var req = CreateRequest(HttpMethod.Post, DoUploadEndpoint, cookie))
+        {
+            req.Content = new FormUrlEncodedContent(new Dictionary<string, string>
+            {
+                ["task"] = "47",
+                ["folder_id"] = targetId
+            });
+            using var res = await Http.SendAsync(req, token);
+            EnsureAuthResponse(res);
+            string raw = await res.Content.ReadAsStringAsync(token);
+            using var doc = ParseJsonResponse(raw);
+            var root = doc.RootElement;
+            if (ReadInt(root, "zt") != 1)
+                throw new LanzouUploadException("蓝奏云登录已失效或无法读取目录列表。", expired: true);
+
+            if (root.TryGetProperty("text", out var list) && list.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var item in list.EnumerateArray())
+                {
+                    if (item.ValueKind != JsonValueKind.Object) continue;
+                    string id = ReadString(item, "fol_id");
+                    string name = ReadString(item, "name");
+                    if (!string.IsNullOrWhiteSpace(id) && !string.IsNullOrWhiteSpace(name))
+                        folders.Add(new LanzouCloudItem(id, name, IsFolder: true, "文件夹", "", ""));
+                }
+            }
+        }
+
+        // 2. 分页获取当前目录下的文件列表 (task=5，最多拉 10 页避免无限循环)
+        for (int pg = 1; pg <= 10; pg++)
+        {
+            using var req = CreateRequest(HttpMethod.Post, DoUploadEndpoint, cookie);
+            req.Content = new FormUrlEncodedContent(new Dictionary<string, string>
+            {
+                ["task"] = "5",
+                ["folder_id"] = targetId,
+                ["pg"] = pg.ToString()
+            });
+            using var res = await Http.SendAsync(req, token);
+            EnsureAuthResponse(res);
+            string raw = await res.Content.ReadAsStringAsync(token);
+            using var doc = ParseJsonResponse(raw);
+            var root = doc.RootElement;
+            if (ReadInt(root, "zt") != 1) break;
+            if (!root.TryGetProperty("text", out var list) || list.ValueKind != JsonValueKind.Array) break;
+
+            int pageCount = 0;
+            foreach (var item in list.EnumerateArray())
+            {
+                if (item.ValueKind != JsonValueKind.Object) continue;
+                string id = ReadString(item, "id");
+                string name = ReadString(item, "name_all");
+                if (string.IsNullOrWhiteSpace(name)) name = ReadString(item, "name");
+                if (string.IsNullOrWhiteSpace(id) || string.IsNullOrWhiteSpace(name)) continue;
+                files.Add(new LanzouCloudItem(
+                    id,
+                    name,
+                    IsFolder: false,
+                    ReadString(item, "size"),
+                    ReadString(item, "time"),
+                    ReadString(item, "downs")));
+                pageCount++;
+            }
+            if (pageCount < 18) break;
+        }
+
+        return (folders, files);
+    }
+
+    internal static async Task<(Uri ShareUrl, string? Password)> GetItemShareAsync(
+        LanzouCloudItem item, string cookie, CancellationToken token = default)
+    {
+        if (item.IsFolder)
+        {
+            using var req = CreateRequest(HttpMethod.Post, DoUploadEndpoint, cookie);
+            req.Content = new FormUrlEncodedContent(new Dictionary<string, string>
+            {
+                ["task"] = "18",
+                ["folder_id"] = item.Id
+            });
+            using var res = await Http.SendAsync(req, token);
+            EnsureAuthResponse(res);
+            using var doc = ParseJsonResponse(await res.Content.ReadAsStringAsync(token));
+            var root = doc.RootElement;
+            if (ReadInt(root, "zt") != 1 || !root.TryGetProperty("info", out var info) || info.ValueKind != JsonValueKind.Object)
+                throw new LanzouUploadException("无法获取该文件夹的分享链接。");
+            string url = ReadString(info, "new_url");
+            if (!Uri.TryCreate(url, UriKind.Absolute, out var uri))
+                throw new LanzouUploadException("蓝奏云未返回有效的文件夹分享地址。");
+            string pwd = ReadInt(info, "onof") == 1 ? ReadString(info, "pwd") : "";
+            return (uri, string.IsNullOrWhiteSpace(pwd) ? null : pwd);
+        }
+        else
+        {
+            var (domain, code, pwd) = await FetchFileShareFullAsync(item.Id, cookie, token);
+            string url = $"{domain.TrimEnd('/')}/{code.TrimStart('/')}";
+            if (!Uri.TryCreate(url, UriKind.Absolute, out var uri))
+                throw new LanzouUploadException($"蓝奏云返回了无效的分享链接：{url}");
+            return (uri, pwd);
+        }
+    }
+
+    internal static async Task DeleteItemAsync(LanzouCloudItem item, string cookie, CancellationToken token = default)
+    {
+        using var req = CreateRequest(HttpMethod.Post, DoUploadEndpoint, cookie);
+        req.Content = new FormUrlEncodedContent(item.IsFolder
+            ? new Dictionary<string, string> { ["task"] = "3", ["folder_id"] = item.Id }
+            : new Dictionary<string, string> { ["task"] = "6", ["file_id"] = item.Id });
+        using var res = await Http.SendAsync(req, token);
+        EnsureAuthResponse(res);
+        using var doc = ParseJsonResponse(await res.Content.ReadAsStringAsync(token));
+        var root = doc.RootElement;
+        if (ReadInt(root, "zt") != 1)
+        {
+            string info = ReadString(root, "info");
+            throw new LanzouUploadException(string.IsNullOrWhiteSpace(info)
+                ? $"删除「{item.Name}」失败（非空文件夹请先清空内部文件）。"
+                : $"删除「{item.Name}」失败：{info}");
+        }
+    }
+
+    private static void EnsureAuthResponse(HttpResponseMessage response)
+    {
+        if (response.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden ||
+            (int)response.StatusCode is >= 300 and < 400)
+            throw new LanzouUploadException("蓝奏云登录已失效或 Cookie 无效，请重新粘贴 Cookie。", expired: true);
+        if (!response.IsSuccessStatusCode)
+            throw new LanzouUploadException($"蓝奏云接口返回 HTTP {(int)response.StatusCode}。");
+    }
+
+    private static JsonDocument ParseJsonResponse(string raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw) || !raw.TrimStart().StartsWith('{'))
+            throw new LanzouUploadException("蓝奏云接口响应异常，可能是 Cookie 已失效。", expired: true);
+        return JsonDocument.Parse(raw);
     }
 
     internal static async Task<LanzouUploadResult> UploadFileAsync(
@@ -257,6 +412,12 @@ internal static class LanzouUploadApi
 
     private static async Task<(string Domain, string Code)> FetchShareInfoAsync(string fileId, string cookie, CancellationToken token)
     {
+        var (domain, code, _) = await FetchFileShareFullAsync(fileId, cookie, token);
+        return (domain, code);
+    }
+
+    private static async Task<(string Domain, string Code, string? Password)> FetchFileShareFullAsync(string fileId, string cookie, CancellationToken token)
+    {
         using var request = CreateRequest(HttpMethod.Post, DoUploadEndpoint, cookie);
         request.Content = new FormUrlEncodedContent(new Dictionary<string, string>
         {
@@ -264,8 +425,8 @@ internal static class LanzouUploadApi
             ["file_id"] = fileId
         });
         using var response = await Http.SendAsync(request, token);
-        response.EnsureSuccessStatusCode();
-        using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync(token));
+        EnsureAuthResponse(response);
+        using var doc = ParseJsonResponse(await response.Content.ReadAsStringAsync(token));
         var root = doc.RootElement;
         if (ReadInt(root, "zt") != 1 || !root.TryGetProperty("info", out var info) || info.ValueKind != JsonValueKind.Object)
             throw new LanzouUploadException("无法获取蓝奏云文件分享链接。");
@@ -273,7 +434,8 @@ internal static class LanzouUploadApi
         string code = ReadString(info, "f_id");
         if (string.IsNullOrWhiteSpace(domain) || string.IsNullOrWhiteSpace(code))
             throw new LanzouUploadException("蓝奏云未返回完整分享地址。");
-        return (domain, code);
+        string pwd = ReadInt(info, "onof") == 1 ? ReadString(info, "pwd") : "";
+        return (domain, code, string.IsNullOrWhiteSpace(pwd) ? null : pwd);
     }
 
     private static async Task<bool> TrySetPasswordAsync(string fileId, string password, string cookie, CancellationToken token)
@@ -456,44 +618,54 @@ internal sealed class LanzouCookieDialog : Form
 internal sealed class LanzouUploadDialog : Form
 {
     private readonly ModernToolButton cookieBtn;
-    private readonly ComboBox folderBox = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 170 };
-    private readonly TextBox passwordBox = new() { Width = 92, MaxLength = 12, PlaceholderText = "可留空" };
+    private readonly Label pathLabel = new()
+    {
+        AutoSize = true, ForeColor = Theme.Ink, Font = new Font("Microsoft YaHei UI", 9.5f, FontStyle.Bold),
+        Margin = new Padding(0, 7, 10, 0), BackColor = Color.Transparent, Text = "当前位置：根目录"
+    };
+    private readonly ModernToolButton upBtn;
+    private readonly TextBox passwordBox = new() { Width = 86, MaxLength = 12, PlaceholderText = "可留空" };
     private readonly ModernToolButton pickFileBtn;
     private readonly ProgressBar progressBar = new() { Dock = DockStyle.Fill, Minimum = 0, Maximum = 100, Visible = false };
-    private readonly Label statusLabel = Theme.Label("拖入 RAR / ZIP / 7Z / EXE / 文档 / 图片等文件到这里，即可直接上传到蓝奏云并复制分享链接。", Theme.Muted);
-    private readonly ListView resultList = new()
+    private readonly Label statusLabel = Theme.Label("拖入 RAR / ZIP / 7Z / EXE / 文档 / 图片等文件到这里，即可直接上传到当前蓝奏云目录。", Theme.Muted);
+    private readonly ListView fileList = new()
     {
         Dock = DockStyle.Fill,
         View = View.Details,
         FullRowSelect = true,
+        MultiSelect = true,
         GridLines = true,
         BackColor = Color.White
     };
+    private readonly Stack<LanzouFolder> navStack = new();
     private readonly Queue<string> queue = new();
     private CancellationTokenSource? uploadCts;
     private bool uploading;
+    private bool loadingList;
+
+    private LanzouFolder CurrentFolder => navStack.Count > 0 ? navStack.Peek() : new LanzouFolder("-1", "根目录");
 
     internal LanzouUploadDialog()
     {
-        Text = "蓝奏云文件直传 · 截图与外链";
+        Text = "蓝奏云网盘管理与直传 · 截图与外链";
         Font = Theme.Body;
         BackColor = Theme.Background;
         AutoScaleMode = AutoScaleMode.Dpi;
         StartPosition = FormStartPosition.CenterScreen;
-        ClientSize = new Size(760, 520);
-        MinimumSize = new Size(640, 420);
+        ClientSize = new Size(860, 580);
+        MinimumSize = new Size(720, 460);
         ShowInTaskbar = true;
 
         var root = Theme.Grid();
         root.Padding = new Padding(14);
         root.RowStyles.Add(new RowStyle(SizeType.Absolute, 54));
-        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 88));
+        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 64));
         root.RowStyles.Add(new RowStyle(SizeType.Absolute, 26));
-        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 14));
+        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 12));
         root.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
         root.RowStyles.Add(new RowStyle(SizeType.Absolute, 42));
 
-        // 顶部配置卡片
+        // 顶部配置与导航卡片
         var topCard = new RoundedCardPanel
         {
             Dock = DockStyle.Fill,
@@ -506,17 +678,15 @@ internal sealed class LanzouUploadDialog : Form
         {
             Dock = DockStyle.Fill, WrapContents = false, Margin = Padding.Empty, Padding = Padding.Empty, BackColor = Color.Transparent
         };
-        cookieBtn = new ModernToolButton("蓝奏云登录", EditorIcon.User, OpenCookieDialog, compact: true) { Margin = new Padding(0, 3, 10, 0) };
+        cookieBtn = new ModernToolButton("蓝奏云登录", EditorIcon.User, OpenCookieDialog, compact: true) { Margin = new Padding(0, 3, 8, 0) };
+        upBtn = new ModernToolButton("返回上级", EditorIcon.Undo, NavigateUp, compact: true) { Margin = new Padding(0, 3, 8, 0), Enabled = false };
         topFlow.Controls.Add(cookieBtn);
-        topFlow.Controls.Add(new Label { Text = "上传目录", AutoSize = true, ForeColor = Theme.Muted, Margin = new Padding(0, 8, 6, 0), BackColor = Color.Transparent });
-        folderBox.Margin = new Padding(0, 4, 10, 0);
-        folderBox.Items.Add(new LanzouFolder("-1", "根目录"));
-        folderBox.SelectedIndex = 0;
-        topFlow.Controls.Add(folderBox);
-        topFlow.Controls.Add(new Label { Text = "提取码", AutoSize = true, ForeColor = Theme.Muted, Margin = new Padding(0, 8, 6, 0), BackColor = Color.Transparent });
+        topFlow.Controls.Add(upBtn);
+        topFlow.Controls.Add(pathLabel);
+        topFlow.Controls.Add(new Label { Text = "上传提取码", AutoSize = true, ForeColor = Theme.Muted, Margin = new Padding(6, 8, 6, 0), BackColor = Color.Transparent });
         passwordBox.Margin = new Padding(0, 4, 10, 0);
         topFlow.Controls.Add(passwordBox);
-        pickFileBtn = new ModernToolButton("选择文件上传", EditorIcon.Upload, PickFiles, primary: true, compact: true) { Margin = new Padding(0, 3, 0, 0) };
+        pickFileBtn = new ModernToolButton("上传文件", EditorIcon.Upload, PickFiles, primary: true, compact: true) { Margin = new Padding(0, 3, 0, 0) };
         topFlow.Controls.Add(pickFileBtn);
         topCard.Controls.Add(topFlow);
         root.Controls.Add(topCard, 0, 0);
@@ -525,7 +695,7 @@ internal sealed class LanzouUploadDialog : Form
         var dropCard = new RoundedCardPanel
         {
             Dock = DockStyle.Fill,
-            Padding = new Padding(12),
+            Padding = new Padding(8),
             Margin = new Padding(0, 0, 0, 6),
             CardColor = Color.FromArgb(245, 250, 249),
             BorderColor = EditorTheme.ActiveBg,
@@ -536,8 +706,8 @@ internal sealed class LanzouUploadDialog : Form
             Dock = DockStyle.Fill,
             TextAlign = ContentAlignment.MiddleCenter,
             ForeColor = EditorTheme.ActiveBg,
-            Font = new Font("Microsoft YaHei UI", 10.5f, FontStyle.Bold),
-            Text = "将 RAR / ZIP / 7Z / EXE / PDF / 图片等文件拖到此处上传（单文件最大 100 MB）\n上传完成后自动复制分享链接到剪贴板",
+            Font = new Font("Microsoft YaHei UI", 9.8f, FontStyle.Bold),
+            Text = "将文件拖到此处直接上传到当前目录（单文件最大 100 MB），上传后自动复制分享链接",
             BackColor = Color.Transparent,
             Cursor = Cursors.Hand
         };
@@ -548,27 +718,44 @@ internal sealed class LanzouUploadDialog : Form
         root.Controls.Add(statusLabel, 0, 2);
         root.Controls.Add(progressBar, 0, 3);
 
-        resultList.Columns.Add("文件名", 210);
-        resultList.Columns.Add("蓝奏云分享链接", 310);
-        resultList.Columns.Add("提取码", 80);
-        resultList.Columns.Add("状态", 100);
-        resultList.DoubleClick += (_, _) => CopySelectedLink();
-        root.Controls.Add(resultList, 0, 4);
+        // 蓝奏云目录与文件列表
+        fileList.Columns.Add("名称（双击文件夹进入 / 双击文件复制链接）", 330);
+        fileList.Columns.Add("大小", 82);
+        fileList.Columns.Add("上传时间", 110);
+        fileList.Columns.Add("下载", 58);
+        fileList.Columns.Add("分享链接", 220);
+        fileList.DoubleClick += (_, _) => HandleDoubleClick();
+        fileList.KeyDown += (_, e) =>
+        {
+            if (e.KeyCode == Keys.Delete) { e.Handled = true; _ = DeleteSelectedAsync(); }
+            else if (e.KeyCode == Keys.Back) { e.Handled = true; NavigateUp(); }
+            else if (e.KeyCode == Keys.F5) { e.Handled = true; _ = LoadCurrentFolderAsync(); }
+        };
+
+        var ctxMenu = new ContextMenuStrip();
+        ctxMenu.Items.Add("打开文件夹 / 复制分享链接", null, (_, _) => HandleDoubleClick());
+        ctxMenu.Items.Add("复制分享链接", null, (_, _) => _ = CopySelectedShareAsync(openInBrowser: false));
+        ctxMenu.Items.Add("在浏览器打开分享页", null, (_, _) => _ = CopySelectedShareAsync(openInBrowser: true));
+        ctxMenu.Items.Add(new ToolStripSeparator());
+        ctxMenu.Items.Add("删除选中项 (Del)", null, (_, _) => _ = DeleteSelectedAsync());
+        fileList.ContextMenuStrip = ctxMenu;
+        root.Controls.Add(fileList, 0, 4);
 
         var bottomBar = new FlowLayoutPanel
         {
             Dock = DockStyle.Fill, WrapContents = false, Padding = new Padding(0, 6, 0, 0), Margin = Padding.Empty
         };
-        bottomBar.Controls.Add(new ModernToolButton("复制选中链接", EditorIcon.Check, CopySelectedLink, primary: true, compact: true));
-        bottomBar.Controls.Add(new ModernToolButton("打开分享页", EditorIcon.Globe, OpenSelectedLink, compact: true));
-        bottomBar.Controls.Add(new ModernToolButton("刷新目录", EditorIcon.Redo, () => _ = RefreshFoldersAsync(), compact: true));
+        bottomBar.Controls.Add(new ModernToolButton("复制分享链接", EditorIcon.Check, () => _ = CopySelectedShareAsync(openInBrowser: false), primary: true, compact: true));
+        bottomBar.Controls.Add(new ModernToolButton("打开分享页", EditorIcon.Globe, () => _ = CopySelectedShareAsync(openInBrowser: true), compact: true));
+        bottomBar.Controls.Add(new ModernToolButton("删除选中", EditorIcon.Trash, () => _ = DeleteSelectedAsync(), compact: true));
+        bottomBar.Controls.Add(new ModernToolButton("刷新列表", EditorIcon.Redo, () => _ = LoadCurrentFolderAsync(), compact: true));
         bottomBar.Controls.Add(new ModernToolButton("关闭", EditorIcon.Close, Close, compact: true));
         root.Controls.Add(bottomBar, 0, 5);
         Controls.Add(root);
 
         EnableDrop(this);
         RefreshCookieState();
-        Shown += (_, _) => _ = RefreshFoldersAsync();
+        Shown += (_, _) => _ = LoadCurrentFolderAsync();
     }
 
     private void EnableDrop(Control ctrl)
@@ -594,38 +781,234 @@ internal sealed class LanzouUploadDialog : Form
         cookieBtn.Active = saved;
     }
 
+    private void UpdatePathHeader()
+    {
+        upBtn.Enabled = navStack.Count > 0;
+        if (navStack.Count == 0)
+        {
+            pathLabel.Text = "当前位置：根目录";
+        }
+        else
+        {
+            var names = navStack.Reverse().Select(f => f.Name);
+            pathLabel.Text = "当前位置：根目录 / " + string.Join(" / ", names);
+        }
+    }
+
     private void OpenCookieDialog()
     {
         using var dialog = new LanzouCookieDialog();
         var result = dialog.ShowDialog(this);
         RefreshCookieState();
-        if (result == DialogResult.OK && dialog.LoadedFolders is { Count: > 0 } folders)
+        if (result == DialogResult.OK)
         {
-            BindFolders(folders);
-            statusLabel.ForeColor = Theme.Muted;
-            statusLabel.Text = "蓝奏云登录已保存，现在可以拖入文件上传。";
+            navStack.Clear();
+            UpdatePathHeader();
+            _ = LoadCurrentFolderAsync();
         }
     }
 
-    private async Task RefreshFoldersAsync()
+    private void NavigateUp()
+    {
+        if (navStack.Count == 0 || loadingList) return;
+        navStack.Pop();
+        UpdatePathHeader();
+        _ = LoadCurrentFolderAsync();
+    }
+
+    private void HandleDoubleClick()
+    {
+        if (fileList.SelectedItems.Count == 0 || fileList.SelectedItems[0].Tag is not LanzouCloudItem item) return;
+        if (item.IsFolder)
+        {
+            navStack.Push(new LanzouFolder(item.Id, item.Name));
+            UpdatePathHeader();
+            _ = LoadCurrentFolderAsync();
+        }
+        else
+        {
+            _ = CopySelectedShareAsync(openInBrowser: false);
+        }
+    }
+
+    private async Task LoadCurrentFolderAsync()
     {
         string? cookie = LanzouSession.Load();
-        if (string.IsNullOrEmpty(cookie)) return;
+        if (string.IsNullOrEmpty(cookie))
+        {
+            fileList.Items.Clear();
+            statusLabel.ForeColor = Theme.Muted;
+            statusLabel.Text = "尚未登录蓝奏云，请点击左上角「蓝奏云登录」粘贴 Cookie。";
+            return;
+        }
+        if (loadingList) return;
+        loadingList = true;
+        statusLabel.ForeColor = Theme.Muted;
+        statusLabel.Text = $"正在读取「{CurrentFolder.Name}」的目录与文件…";
         try
         {
-            var folders = await LanzouUploadApi.VerifyAndListFoldersAsync(cookie);
-            if (!IsDisposed) BindFolders(folders);
+            var (folders, files) = await LanzouUploadApi.ListDirectoryAsync(cookie, CurrentFolder.Id);
+            if (IsDisposed) return;
+
+            fileList.BeginUpdate();
+            try
+            {
+                fileList.Items.Clear();
+                foreach (var folder in folders)
+                {
+                    var row = new ListViewItem($"📁 {folder.Name}");
+                    row.SubItems.Add("文件夹");
+                    row.SubItems.Add("");
+                    row.SubItems.Add("");
+                    row.SubItems.Add("");
+                    row.Tag = folder;
+                    fileList.Items.Add(row);
+                }
+                foreach (var file in files)
+                {
+                    var row = new ListViewItem($"📄 {file.Name}");
+                    row.SubItems.Add(file.Size);
+                    row.SubItems.Add(file.Time);
+                    row.SubItems.Add(file.Downloads);
+                    row.SubItems.Add(file.ShareUrl?.AbsoluteUri ?? "双击或点下方获取");
+                    row.Tag = file;
+                    fileList.Items.Add(row);
+                }
+            }
+            finally { fileList.EndUpdate(); }
+
+            statusLabel.ForeColor = Theme.Muted;
+            statusLabel.Text = $"「{CurrentFolder.Name}」共有 {folders.Count} 个文件夹、{files.Count} 个文件。双击文件夹进入，双击文件复制分享链接。";
         }
-        catch { }
+        catch (LanzouUploadException error)
+        {
+            if (IsDisposed) return;
+            statusLabel.ForeColor = Theme.Error;
+            statusLabel.Text = error.Message;
+            if (error.Expired)
+            {
+                LanzouSession.Clear();
+                RefreshCookieState();
+            }
+        }
+        catch (Exception error) when (error is HttpRequestException or TaskCanceledException or JsonException)
+        {
+            if (!IsDisposed) { statusLabel.ForeColor = Theme.Error; statusLabel.Text = "读取蓝奏云目录失败，请检查网络后重试。"; }
+        }
+        finally
+        {
+            loadingList = false;
+        }
     }
 
-    private void BindFolders(List<LanzouFolder> folders)
+    private async Task CopySelectedShareAsync(bool openInBrowser)
     {
-        string? prevId = (folderBox.SelectedItem as LanzouFolder)?.Id;
-        folderBox.Items.Clear();
-        foreach (var f in folders) folderBox.Items.Add(f);
-        int idx = folders.FindIndex(f => f.Id == prevId);
-        folderBox.SelectedIndex = idx >= 0 ? idx : 0;
+        if (fileList.SelectedItems.Count == 0 || fileList.SelectedItems[0].Tag is not LanzouCloudItem item)
+        {
+            statusLabel.ForeColor = Theme.Muted;
+            statusLabel.Text = "请先在列表中选中一个文件或文件夹。";
+            return;
+        }
+        string? cookie = LanzouSession.Load();
+        if (string.IsNullOrEmpty(cookie)) return;
+
+        var row = fileList.SelectedItems[0];
+        try
+        {
+            Uri shareUrl;
+            string? pwd;
+            if (item.ShareUrl is not null)
+            {
+                shareUrl = item.ShareUrl;
+                pwd = item.Password;
+            }
+            else
+            {
+                statusLabel.ForeColor = Theme.Muted;
+                statusLabel.Text = $"正在获取「{item.Name}」的分享链接…";
+                (shareUrl, pwd) = await LanzouUploadApi.GetItemShareAsync(item, cookie);
+                if (IsDisposed) return;
+                var updated = item with { ShareUrl = shareUrl, Password = pwd };
+                row.Tag = updated;
+                row.SubItems[4].Text = string.IsNullOrEmpty(pwd) ? shareUrl.AbsoluteUri : $"{shareUrl.AbsoluteUri} (码:{pwd})";
+            }
+
+            if (openInBrowser)
+            {
+                System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(shareUrl.AbsoluteUri) { UseShellExecute = true });
+                statusLabel.ForeColor = EditorTheme.ActiveBg;
+                statusLabel.Text = $"已在浏览器打开：{shareUrl.AbsoluteUri}";
+                return;
+            }
+
+            string copyText = string.IsNullOrEmpty(pwd) ? shareUrl.AbsoluteUri : $"{shareUrl.AbsoluteUri} 提取码：{pwd}";
+            Clipboard.SetText(copyText);
+            statusLabel.ForeColor = EditorTheme.ActiveBg;
+            statusLabel.Text = $"已复制分享链接：{copyText}";
+        }
+        catch (LanzouUploadException error)
+        {
+            if (!IsDisposed) { statusLabel.ForeColor = Theme.Error; statusLabel.Text = error.Message; }
+        }
+        catch (Exception error) when (error is HttpRequestException or TaskCanceledException or JsonException or ExternalException)
+        {
+            if (!IsDisposed) { statusLabel.ForeColor = Theme.Error; statusLabel.Text = "获取或复制分享链接失败，请重试。"; }
+        }
+    }
+
+    private async Task DeleteSelectedAsync()
+    {
+        if (uploading || loadingList) return;
+        var selectedItems = fileList.SelectedItems.Cast<ListViewItem>()
+            .Select(r => r.Tag as LanzouCloudItem)
+            .OfType<LanzouCloudItem>()
+            .ToArray();
+        if (selectedItems.Length == 0)
+        {
+            statusLabel.ForeColor = Theme.Muted;
+            statusLabel.Text = "请先选中要删除的文件或文件夹。";
+            return;
+        }
+
+        string desc = selectedItems.Length == 1
+            ? $"「{selectedItems[0].Name}」"
+            : $"选中的 {selectedItems.Length} 个项目";
+        if (MessageBox.Show(this, $"确定从蓝奏云永久删除{desc}吗？删除后无法恢复。", "删除蓝奏云文件",
+                MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes)
+            return;
+
+        string? cookie = LanzouSession.Load();
+        if (string.IsNullOrEmpty(cookie)) return;
+
+        int ok = 0, fail = 0;
+        string? lastErr = null;
+        foreach (var item in selectedItems)
+        {
+            statusLabel.ForeColor = Theme.Muted;
+            statusLabel.Text = $"正在删除：{item.Name} …";
+            try
+            {
+                await LanzouUploadApi.DeleteItemAsync(item, cookie);
+                ok++;
+            }
+            catch (LanzouUploadException error)
+            {
+                fail++;
+                lastErr = error.Message;
+                if (error.Expired) { LanzouSession.Clear(); RefreshCookieState(); break; }
+            }
+            catch (Exception)
+            {
+                fail++;
+                lastErr = $"删除「{item.Name}」失败，请检查网络。";
+            }
+        }
+        if (IsDisposed) return;
+        await LoadCurrentFolderAsync();
+        statusLabel.ForeColor = fail > 0 ? Theme.Error : EditorTheme.ActiveBg;
+        statusLabel.Text = fail == 0
+            ? $"已成功删除 {ok} 项。"
+            : $"已删除 {ok} 项，失败 {fail} 项。{lastErr}";
     }
 
     private void PickFiles()
@@ -671,6 +1054,8 @@ internal sealed class LanzouUploadDialog : Form
         uploadCts = new CancellationTokenSource();
         var token = uploadCts.Token;
         progressBar.Visible = true;
+        bool uploadedAny = false;
+        LanzouUploadResult? lastSuccess = null;
         try
         {
             while (queue.TryDequeue(out string? filePath) && !token.IsCancellationRequested)
@@ -684,19 +1069,19 @@ internal sealed class LanzouUploadDialog : Form
                     break;
                 }
 
-                string folderId = (folderBox.SelectedItem as LanzouFolder)?.Id ?? "-1";
+                string folderId = CurrentFolder.Id;
                 string pwd = passwordBox.Text.Trim();
                 string name = Path.GetFileName(filePath);
                 progressBar.Value = 0;
                 statusLabel.ForeColor = Theme.Muted;
-                statusLabel.Text = $"正在上传到蓝奏云：{name} …";
+                statusLabel.Text = $"正在上传到「{CurrentFolder.Name}」：{name} …";
 
                 var progress = new Progress<int>(p =>
                 {
                     if (!IsDisposed)
                     {
                         progressBar.Value = Math.Clamp(p, 0, 100);
-                        statusLabel.Text = $"正在上传到蓝奏云：{name}（{p}%）";
+                        statusLabel.Text = $"正在上传到「{CurrentFolder.Name}」：{name}（{p}%）";
                     }
                 });
 
@@ -704,36 +1089,19 @@ internal sealed class LanzouUploadDialog : Form
                 {
                     var res = await LanzouUploadApi.UploadFileAsync(filePath, cookie, folderId, pwd, progress, token);
                     if (IsDisposed) return;
+                    uploadedAny = true;
+                    lastSuccess = res;
 
-                    var row = new ListViewItem(res.FileName);
-                    row.SubItems.Add(res.ShareUrl.AbsoluteUri);
-                    row.SubItems.Add(res.Password ?? "无");
-                    row.SubItems.Add("成功");
-                    row.Tag = res;
-                    resultList.Items.Insert(0, row);
-                    row.Selected = true;
-
-                    string copyText = FormatShareText(res);
-                    try
-                    {
-                        Clipboard.SetText(copyText);
-                        statusLabel.ForeColor = EditorTheme.ActiveBg;
-                        statusLabel.Text = $"上传成功！分享链接已自动复制：{copyText}";
-                    }
-                    catch (ExternalException)
-                    {
-                        statusLabel.ForeColor = EditorTheme.ActiveBg;
-                        statusLabel.Text = $"上传成功：{res.ShareUrl.AbsoluteUri}";
-                    }
+                    string copyText = string.IsNullOrEmpty(res.Password)
+                        ? res.ShareUrl.AbsoluteUri
+                        : $"{res.ShareUrl.AbsoluteUri} 提取码：{res.Password}";
+                    try { Clipboard.SetText(copyText); } catch (ExternalException) { }
+                    statusLabel.ForeColor = EditorTheme.ActiveBg;
+                    statusLabel.Text = $"上传成功！分享链接已自动复制：{copyText}";
                 }
                 catch (LanzouUploadException error)
                 {
                     if (IsDisposed) return;
-                    var row = new ListViewItem(name);
-                    row.SubItems.Add("");
-                    row.SubItems.Add("");
-                    row.SubItems.Add("失败");
-                    resultList.Items.Insert(0, row);
                     statusLabel.ForeColor = Theme.Error;
                     statusLabel.Text = error.Message;
                     if (error.Expired)
@@ -757,38 +1125,19 @@ internal sealed class LanzouUploadDialog : Form
             uploading = false;
             if (!IsDisposed) progressBar.Visible = false;
         }
-    }
 
-    private static string FormatShareText(LanzouUploadResult res) =>
-        string.IsNullOrEmpty(res.Password)
-            ? res.ShareUrl.AbsoluteUri
-            : $"{res.ShareUrl.AbsoluteUri} 提取码：{res.Password}";
-
-    private void CopySelectedLink()
-    {
-        if (resultList.SelectedItems.Count == 0 || resultList.SelectedItems[0].Tag is not LanzouUploadResult res) return;
-        string text = FormatShareText(res);
-        try
+        if (!IsDisposed && uploadedAny)
         {
-            Clipboard.SetText(text);
-            statusLabel.ForeColor = EditorTheme.ActiveBg;
-            statusLabel.Text = $"已复制：{text}";
+            await LoadCurrentFolderAsync();
+            if (lastSuccess is not null)
+            {
+                string copyText = string.IsNullOrEmpty(lastSuccess.Password)
+                    ? lastSuccess.ShareUrl.AbsoluteUri
+                    : $"{lastSuccess.ShareUrl.AbsoluteUri} 提取码：{lastSuccess.Password}";
+                statusLabel.ForeColor = EditorTheme.ActiveBg;
+                statusLabel.Text = $"上传完成并已刷新列表！分享链接已复制：{copyText}";
+            }
         }
-        catch (ExternalException)
-        {
-            statusLabel.ForeColor = Theme.Error;
-            statusLabel.Text = "剪贴板正被占用，请重试。";
-        }
-    }
-
-    private void OpenSelectedLink()
-    {
-        if (resultList.SelectedItems.Count == 0 || resultList.SelectedItems[0].Tag is not LanzouUploadResult res) return;
-        try
-        {
-            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(res.ShareUrl.AbsoluteUri) { UseShellExecute = true });
-        }
-        catch { }
     }
 
     protected override void Dispose(bool disposing)
