@@ -8,7 +8,7 @@ namespace SnapLink;
 
 internal sealed partial class MainWindow : Form
 {
-    private readonly Label status = Theme.Label("拖入本地图片，登录后自动上传", Theme.Muted);
+    private readonly Label status = Theme.Label("拖入本地或网页图片（支持 PNG/JPG/GIF/WebP/AVIF），登录后自动上传", Theme.Muted);
     private readonly FlowLayoutPanel captureList = new()
     {
         Dock = DockStyle.Fill, AutoScroll = true, WrapContents = true,
@@ -769,13 +769,22 @@ internal sealed partial class MainWindow : Form
         control.AllowDrop = true;
         control.DragEnter += (_, e) =>
         {
-            e.Effect = e.Data?.GetDataPresent(DataFormats.FileDrop, autoConvert: false) == true &&
-                (e.AllowedEffect & DragDropEffects.Copy) != 0 ? DragDropEffects.Copy : DragDropEffects.None;
+            e.Effect = WebImageDrop.CanAcceptDrop(e.Data) &&
+                (e.AllowedEffect & (DragDropEffects.Copy | DragDropEffects.Link)) != 0
+                ? DragDropEffects.Copy : DragDropEffects.None;
         };
         control.DragDrop += (_, e) =>
         {
-            if (e.Data?.GetData(DataFormats.FileDrop, autoConvert: false) is string[] paths)
+            if (e.Data is null) return;
+            if (e.Data.GetDataPresent(DataFormats.FileDrop, autoConvert: false) &&
+                e.Data.GetData(DataFormats.FileDrop, autoConvert: false) is string[] paths)
+            {
                 _ = ImportFilesAsync(paths);
+            }
+            else if (WebImageDrop.ExtractDroppedWebImage(e.Data) is { } webImage)
+            {
+                _ = ImportWebImageAsync(webImage);
+            }
         };
         foreach (Control child in control.Controls) EnableFileDrop(child);
     }
@@ -790,10 +799,21 @@ internal sealed partial class MainWindow : Form
             try
             {
                 if (!File.Exists(source)) { skipped++; continue; }
-                using var bitmap = Image.FromFile(source);
-                if (!IsSupportedImage(bitmap.RawFormat)) { skipped++; continue; }
-                added.Add(AddLocalImage(bitmap, Path.GetFileName(source),
-                    originalGif: bitmap.RawFormat.Equals(ImageFormat.Gif) ? source : null));
+                byte[] bytes = await File.ReadAllBytesAsync(source);
+                if (IsDisposed) return;
+                if (WebImageDrop.IsGifBytes(bytes))
+                {
+                    using var gif = Image.FromFile(source);
+                    added.Add(AddLocalImage(gif, Path.GetFileName(source), originalGif: source));
+                }
+                else
+                {
+                    using var bitmap = await WebImageDrop.DecodeAsync(bytes, source, this, CancellationToken.None);
+                    if (IsDisposed) return;
+                    if (bitmap is null) { skipped++; continue; }
+                    string name = NormalizeImportedFilename(Path.GetFileName(source));
+                    added.Add(AddLocalImage(bitmap, name));
+                }
             }
             catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException
                 or OutOfMemoryException or ExternalException or NotSupportedException)
@@ -804,13 +824,77 @@ internal sealed partial class MainWindow : Form
         added.RemoveAll(entry => !captures.Contains(entry));
         if (added.Count == 0)
         {
-            SetStatus("没有可添加的图片。支持 PNG、JPEG、GIF、BMP 和 TIFF。", true);
+            SetStatus("没有可添加的图片。支持 PNG、JPEG、GIF、BMP、TIFF、WebP 和 AVIF。", true);
             return;
         }
+        FinishImportedEntries(added, $"已添加 {added.Count} 张图片" + (skipped == 0 ? "" : $"，跳过 {skipped} 个文件"));
+    }
+
+    private async Task ImportWebImageAsync(DroppedWebImage dropped)
+    {
+        if (IsDisposed) return;
+        SetStatus("正在下载并解析拖入的网页图片…");
+        string? tempGif = null;
+        try
+        {
+            var (bytes, rawName) = await WebImageDrop.DownloadAsync(dropped, CancellationToken.None);
+            if (IsDisposed) return;
+
+            CaptureEntry entry;
+            if (WebImageDrop.IsGifBytes(bytes))
+            {
+                tempGif = Path.Combine(Path.GetTempPath(), $"snaplink-web-{Guid.NewGuid():N}.gif");
+                await File.WriteAllBytesAsync(tempGif, bytes);
+                using var gif = Image.FromFile(tempGif);
+                string gifName = Path.ChangeExtension(rawName, ".gif");
+                entry = AddLocalImage(gif, gifName, originalGif: tempGif);
+            }
+            else
+            {
+                using var bitmap = await WebImageDrop.DecodeAsync(bytes, rawName, this, CancellationToken.None);
+                if (IsDisposed) return;
+                if (bitmap is null)
+                {
+                    SetStatus("无法解码拖入的网页图片，请确认拖入的是有效图片。", true);
+                    return;
+                }
+                entry = AddLocalImage(bitmap, NormalizeImportedFilename(rawName));
+            }
+
+            if (IsDisposed || !captures.Contains(entry)) return;
+            FinishImportedEntries([entry], $"已添加网页图片「{entry.Filename}」");
+        }
+        catch (InvalidOperationException error)
+        {
+            if (!IsDisposed) SetStatus(error.Message, true);
+        }
+        catch (Exception error) when (error is HttpRequestException or TaskCanceledException or IOException
+            or UnauthorizedAccessException or ArgumentException or ExternalException or OutOfMemoryException)
+        {
+            if (!IsDisposed) SetStatus("网页图片下载或解析失败，请检查网络或直接复制图片粘贴。", true);
+        }
+        finally
+        {
+            if (tempGif is not null)
+            {
+                try { File.Delete(tempGif); } catch { }
+            }
+        }
+    }
+
+    private static string NormalizeImportedFilename(string filename)
+    {
+        string ext = Path.GetExtension(filename).ToLowerInvariant();
+        if (ext is ".avif" or ".webp" or ".svg" or ".heic" or ".heif" or ".ico" or "")
+            return Path.ChangeExtension(filename, ".png");
+        return filename;
+    }
+
+    private void FinishImportedEntries(List<CaptureEntry> added, string summary)
+    {
         var last = added[^1];
         SelectTile(last);
         captureList.ScrollControlIntoView(last.Tile);
-        string summary = $"已添加 {added.Count} 张图片" + (skipped == 0 ? "" : $"，跳过 {skipped} 个文件");
         var configured = ConfiguredTargets();
         var activeTargets = configured & LoggedInTargets();
         if (activeTargets == UploadTargets.None)
@@ -1913,6 +1997,7 @@ internal sealed partial class MainWindow : Form
             foreach (var editor in openEditors.Values.ToArray())
                 if (!editor.IsDisposed) editor.Dispose();
             openEditors.Clear();
+            WebViewImageDecoder.Shutdown();
             toutiao?.Dispose();
             toast.Dispose();
             uploading?.Cancel();
