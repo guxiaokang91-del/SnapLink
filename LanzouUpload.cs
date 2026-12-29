@@ -49,7 +49,6 @@ internal static class LanzouSession
         if (string.IsNullOrWhiteSpace(rawInput)) return false;
 
         string? phpdiskInfo = null;
-        string? ylogin = null;
 
         foreach (string line in rawInput.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
         {
@@ -66,16 +65,16 @@ internal static class LanzouSession
                 if (value.Length == 0 || value.Any(c => c < 32 || c >= 127)) continue;
 
                 if (string.Equals(name, "phpdisk_info", StringComparison.Ordinal))
+                {
                     phpdiskInfo = value;
-                else if (string.Equals(name, "ylogin", StringComparison.Ordinal))
-                    ylogin = value;
+                    break;
+                }
             }
+            if (!string.IsNullOrEmpty(phpdiskInfo)) break;
         }
 
         if (string.IsNullOrEmpty(phpdiskInfo)) return false;
-        normalized = string.IsNullOrEmpty(ylogin)
-            ? $"phpdisk_info={phpdiskInfo}"
-            : $"ylogin={ylogin}; phpdisk_info={phpdiskInfo}";
+        normalized = $"phpdisk_info={phpdiskInfo}";
         return true;
     }
 }
@@ -366,7 +365,7 @@ internal sealed class LanzouCookieDialog : Form
         foreach (int height in new[] { 30, 86, 32, 30, 32, 42 })
             layout.RowStyles.Add(new RowStyle(SizeType.Absolute, height));
 
-        layout.Controls.Add(Theme.Label("粘贴已登录 pc.woozooo.com 的 Cookie，程序会自动只提取 ylogin 和 phpdisk_info。"), 0, 0);
+        layout.Controls.Add(Theme.Label("粘贴已登录 pc.woozooo.com 的 Cookie，程序会自动只提取并保存 phpdisk_info。"), 0, 0);
         if (hasSaved) input.Text = saved;
         layout.Controls.Add(input, 0, 1);
         stateLabel = Theme.Label(hasSaved
