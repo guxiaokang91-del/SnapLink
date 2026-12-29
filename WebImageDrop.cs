@@ -14,7 +14,8 @@ internal sealed record DroppedWebImage(
     Uri? ImageUrl,
     Uri? RefererUrl,
     byte[]? InlineBytes,
-    string? FilenameHint);
+    string? FilenameHint,
+    byte[]? FallbackBytes = null);
 
 internal static class WebImageDrop
 {
@@ -58,6 +59,9 @@ internal static class WebImageDrop
 
     internal static DroppedWebImage? ExtractDroppedWebImage(IDataObject data)
     {
+        // 同步抓取浏览器拖拽对象里自带的本地图片字节/位图作为兜底（遇到 403 防盗链或需登录图片时直接使用）
+        byte[]? fallbackBytes = TryExtractEmbeddedImageBytes(data);
+
         // 1. 优先解析浏览器拖拽的 HTML Format（能拿到真实的 <img src="..."> 和 SourceURL Referer）
         if (TryReadStringData(data, "HTML Format") is { } html)
         {
@@ -76,10 +80,10 @@ internal static class WebImageDrop
                     imgMatch.Groups[3].Value).Trim();
 
                 if (TryParseDataUri(rawSrc, out byte[]? inlineBytes, out string? ext))
-                    return new DroppedWebImage(null, referer, inlineBytes, $"网页图片-{DateTime.Now:HHmmss-fff}{ext}");
+                    return new DroppedWebImage(null, referer, inlineBytes, $"网页图片-{DateTime.Now:HHmmss-fff}{ext}", fallbackBytes);
 
                 if (TryResolveHttpUri(rawSrc, referer, out var imgUri))
-                    return new DroppedWebImage(imgUri, referer, null, FilenameFromUri(imgUri));
+                    return new DroppedWebImage(imgUri, referer, null, FilenameFromUri(imgUri), fallbackBytes);
             }
         }
 
@@ -90,28 +94,56 @@ internal static class WebImageDrop
             if (string.IsNullOrWhiteSpace(text)) continue;
 
             if (TryParseDataUri(text, out byte[]? inlineBytes, out string? ext))
-                return new DroppedWebImage(null, null, inlineBytes, $"网页图片-{DateTime.Now:HHmmss-fff}{ext}");
+                return new DroppedWebImage(null, null, inlineBytes, $"网页图片-{DateTime.Now:HHmmss-fff}{ext}", fallbackBytes);
 
             // 只取第一行有效 URL
             string firstLine = text.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries).FirstOrDefault()?.Trim() ?? "";
             if (Uri.TryCreate(firstLine, UriKind.Absolute, out var uri) &&
                 (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps))
-                return new DroppedWebImage(uri, null, null, FilenameFromUri(uri));
+                return new DroppedWebImage(uri, null, null, FilenameFromUri(uri), fallbackBytes);
         }
 
-        // 3. 尝试直接读取位图数据
-        if (data.GetDataPresent(DataFormats.Bitmap, autoConvert: true) &&
-            data.GetData(DataFormats.Bitmap, autoConvert: true) is Image bmp)
+        // 3. 直接使用拖拽对象内嵌的图片数据
+        if (fallbackBytes is { Length: > 0 })
+            return new DroppedWebImage(null, null, fallbackBytes, $"网页图片-{DateTime.Now:HHmmss-fff}.png");
+
+        return null;
+    }
+
+    private static byte[]? TryExtractEmbeddedImageBytes(IDataObject data)
+    {
+        foreach (string fmt in new[] { "FileContents", "PNG", "image/png" })
         {
             try
             {
-                using var ms = new MemoryStream();
-                bmp.Save(ms, ImageFormat.Png);
-                return new DroppedWebImage(null, null, ms.ToArray(), $"网页图片-{DateTime.Now:HHmmss-fff}.png");
+                if (!data.GetDataPresent(fmt, autoConvert: false)) continue;
+                object? raw = data.GetData(fmt, autoConvert: false);
+                if (raw is MemoryStream ms && ms.Length > 0 && ms.Length <= MaxDownloadBytes)
+                    return ms.ToArray();
+                if (raw is Stream stream)
+                {
+                    using var copy = new MemoryStream();
+                    stream.CopyTo(copy);
+                    if (copy.Length > 0 && copy.Length <= MaxDownloadBytes)
+                        return copy.ToArray();
+                }
+                if (raw is byte[] arr && arr.Length > 0 && arr.Length <= MaxDownloadBytes)
+                    return arr;
             }
             catch { }
         }
 
+        try
+        {
+            if (data.GetDataPresent(DataFormats.Bitmap, autoConvert: true) &&
+                data.GetData(DataFormats.Bitmap, autoConvert: true) is Image bmp)
+            {
+                using var ms = new MemoryStream();
+                bmp.Save(ms, ImageFormat.Png);
+                if (ms.Length > 0) return ms.ToArray();
+            }
+        }
+        catch { }
         return null;
     }
 
@@ -123,39 +155,85 @@ internal static class WebImageDrop
         if (dropped.ImageUrl is null)
             throw new InvalidOperationException("未检测到有效的网页图片地址。");
 
-        using var request = new HttpRequestMessage(HttpMethod.Get, dropped.ImageUrl);
-        request.Headers.TryAddWithoutValidation("User-Agent", LanzouClient.BrowserUserAgent);
-        request.Headers.TryAddWithoutValidation("Accept", "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8");
-        if (dropped.RefererUrl is not null)
-            request.Headers.Referrer = dropped.RefererUrl;
+        string name = dropped.FilenameHint ?? FilenameFromUri(dropped.ImageUrl);
 
-        using var response = await Http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token);
-        if (!response.IsSuccessStatusCode)
-            throw new InvalidOperationException($"无法下载网页图片（HTTP {(int)response.StatusCode}）。");
-
-        string? mediaType = response.Content.Headers.ContentType?.MediaType;
-        if (!string.IsNullOrEmpty(mediaType) &&
-            (mediaType.StartsWith("text/html", StringComparison.OrdinalIgnoreCase) ||
-             mediaType.StartsWith("application/json", StringComparison.OrdinalIgnoreCase)))
-            throw new InvalidOperationException("拖入的链接指向网页而不是图片，请直接拖动图片本身。");
-
-        await using var stream = await response.Content.ReadAsStreamAsync(token);
-        using var ms = new MemoryStream();
-        byte[] buffer = new byte[16384];
-        int read;
-        while ((read = await stream.ReadAsync(buffer, token)) > 0)
+        // 依次尝试多种 Referer 策略应对防盗链：1) 无 Referer（微信/微博/多数 CDN）2) 原网页 Referer 3) 图片同源 Referer
+        var imageOrigin = new Uri($"{dropped.ImageUrl.Scheme}://{dropped.ImageUrl.Authority}/");
+        var refererCandidates = new List<Uri?>();
+        if (dropped.RefererUrl is not null) refererCandidates.Add(dropped.RefererUrl);
+        refererCandidates.Add(imageOrigin);
+        string[] hostParts = dropped.ImageUrl.IdnHost.Split('.');
+        if (hostParts.Length >= 3)
         {
-            if (ms.Length + read > MaxDownloadBytes)
-                throw new InvalidOperationException("网页图片超过 30 MB 限制。");
-            ms.Write(buffer, 0, read);
+            string rootDomain = string.Join('.', hostParts[^2..]);
+            if (Uri.TryCreate($"{dropped.ImageUrl.Scheme}://www.{rootDomain}/", UriKind.Absolute, out var wwwRef) &&
+                !refererCandidates.Contains(wwwRef))
+                refererCandidates.Add(wwwRef);
+        }
+        refererCandidates.Add(null);
+
+        HttpStatusCode lastStatus = 0;
+        Exception? lastException = null;
+        foreach (var referer in refererCandidates)
+        {
+            try
+            {
+                using var request = new HttpRequestMessage(HttpMethod.Get, dropped.ImageUrl);
+                request.Headers.TryAddWithoutValidation("User-Agent", LanzouClient.BrowserUserAgent);
+                request.Headers.TryAddWithoutValidation("Accept", "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8");
+                if (referer is not null)
+                    request.Headers.Referrer = referer;
+
+                using var response = await Http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token);
+                if (response.StatusCode is HttpStatusCode.Forbidden or HttpStatusCode.Unauthorized)
+                {
+                    lastStatus = response.StatusCode;
+                    continue;
+                }
+                if (!response.IsSuccessStatusCode)
+                {
+                    lastStatus = response.StatusCode;
+                    break;
+                }
+
+                string? mediaType = response.Content.Headers.ContentType?.MediaType;
+                if (!string.IsNullOrEmpty(mediaType) &&
+                    (mediaType.StartsWith("text/html", StringComparison.OrdinalIgnoreCase) ||
+                     mediaType.StartsWith("application/json", StringComparison.OrdinalIgnoreCase)))
+                    throw new InvalidOperationException("拖入的链接指向网页而不是图片，请直接拖动图片本身。");
+
+                await using var stream = await response.Content.ReadAsStreamAsync(token);
+                using var ms = new MemoryStream();
+                byte[] buffer = new byte[16384];
+                int read;
+                while ((read = await stream.ReadAsync(buffer, token)) > 0)
+                {
+                    if (ms.Length + read > MaxDownloadBytes)
+                        throw new InvalidOperationException("网页图片超过 30 MB 限制。");
+                    ms.Write(buffer, 0, read);
+                }
+
+                byte[] bytes = ms.ToArray();
+                if (bytes.Length > 0)
+                    return (bytes, name);
+            }
+            catch (InvalidOperationException) { throw; }
+            catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
+            catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException)
+            {
+                lastException = ex;
+            }
         }
 
-        byte[] bytes = ms.ToArray();
-        if (bytes.Length == 0)
-            throw new InvalidOperationException("下载到的网页图片内容为空。");
+        // 所有直链下载策略均被拒绝（如强防盗链/需登录站点）时，回退使用浏览器拖拽携带的图片数据
+        if (dropped.FallbackBytes is { Length: > 0 } fb)
+            return (fb, name);
 
-        string name = dropped.FilenameHint ?? FilenameFromUri(dropped.ImageUrl);
-        return (bytes, name);
+        if (lastStatus != 0)
+            throw new InvalidOperationException($"无法下载网页图片（HTTP {(int)lastStatus}），该网站开启了防盗链保护。");
+        if (lastException is not null)
+            throw lastException;
+        throw new InvalidOperationException("下载到的网页图片内容为空。");
     }
 
     internal static bool IsGifBytes(byte[] bytes) =>
